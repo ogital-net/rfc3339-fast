@@ -11,7 +11,7 @@ impl<Tz: chrono::TimeZone> From<chrono::DateTime<Tz>> for Timestamp {
     fn from(value: chrono::DateTime<Tz>) -> Self {
         // chrono's `timestamp()` returns signed Unix seconds and
         // `timestamp_subsec_nanos()` returns nanos in [0, 1e9), so this
-        // already matches our canonical form — no SystemTime detour.
+        // already matches our canonical form without a SystemTime detour.
         // Saturate to the `Timestamp` range to uphold its invariant.
         let seconds = value.timestamp();
         let nanos = value.timestamp_subsec_nanos();

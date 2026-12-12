@@ -26,9 +26,9 @@ pub(super) unsafe fn decode_seconds(ascii: &mut &[u8]) -> Result<i64, TimestampE
     // Gather table for `vqtbl2q_u8`. Indices 0..=15 select from `vec0` (bytes
     // 0..16 of input); indices 16..=31 select from `vec1` (bytes 3..19 of
     // input, loaded at offset 3 so that the high indices stay in-range).
-    //   source byte 17 → vec1[14] → index 16+14 = 30
-    //   source byte 18 → vec1[15] → index 16+15 = 31
-    //   source byte 16 → vec1[13] → index 16+13 = 29
+    //   source byte 17 -> vec1[14] -> index 16+14 = 30
+    //   source byte 18 -> vec1[15] -> index 16+15 = 31
+    //   source byte 16 -> vec1[13] -> index 16+13 = 29
     const SHUFFLE: [u8; 16] = [
         0, 1, 2, 3, // Year
         5, 6, // Month

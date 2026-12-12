@@ -93,7 +93,7 @@ pub(super) unsafe fn decode_seconds(ascii: &mut &[u8]) -> Result<i64, TimestampE
         //   src bytes:  0 1 2 3 | 5 6 | 8 9 | 11 12 | 14 15 | 17 18 | 13 | 16
         //
         // For `vec1` (which is loaded at offset +3), the source-byte index `i`
-        // appears at lane `i - 3`, so 17→14, 18→15, 16→13.
+        // appears at lane `i - 3`, so 17 -> 14, 18 -> 15, 16 -> 13.
         const Z: i8 = -128; // 0x80, signals "zero lane" to PSHUFB
         let shuf0 = _mm_setr_epi8(
             0, 1, 2, 3, // Year     (vec0[0..=3])
@@ -111,9 +111,9 @@ pub(super) unsafe fn decode_seconds(ascii: &mut &[u8]) -> Result<i64, TimestampE
             Z, Z, // Day
             Z, Z, // Hour
             Z, Z, // Minute
-            14, 15, // Second   (src 17,18 → vec1[14..=15])
+            14, 15, // Second   (src 17,18 -> vec1[14..=15])
             Z,  // ':'
-            13, // ':'      (src 16 → vec1[13])
+            13, // ':'      (src 16 -> vec1[13])
         );
         let mut tmp = _mm_or_si128(_mm_shuffle_epi8(vec0, shuf0), _mm_shuffle_epi8(vec1, shuf1));
 

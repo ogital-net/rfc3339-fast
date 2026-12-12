@@ -41,7 +41,8 @@
 //! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]
-#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(unsafe_op_in_unsafe_fn, non_ascii_idents)]
+#![warn(missing_docs, missing_debug_implementations, clippy::pedantic)]
 // Crate-wide clippy::pedantic suppressions. Each one is intentional and
 // scoped narrowly enough that the local code makes the safety/perf reason
 // obvious; we silence them at the crate root to keep the hot paths
@@ -49,8 +50,8 @@
 //
 // * `cast_possible_wrap`, `cast_sign_loss`, `cast_lossless`,
 //   `cast_possible_truncation`: the date-arithmetic and SIMD code does a
-//   lot of `u32 ↔ i32` and `usize → u16`/`u32` casts on values that are
-//   provably in range (years bounded by 1–9999, lengths bounded by
+//   lot of `u32 <-> i32` and `usize -> u16`/`u32` casts on values that are
+//   provably in range (years bounded by 1 to 9999, lengths bounded by
 //   `BUFFER_SIZE = 30`, JD math pre-biased into the positive range, etc.).
 //   Switching to `From::from` / `TryFrom` would either fail to compile
 //   (different signedness) or add a runtime check on a hot path.
@@ -144,14 +145,14 @@ impl core::error::Error for TimestampError {}
 ///   inclusive.
 /// * `nanos` is in `[0, 1_000_000_000)`.
 ///
-/// All public constructors enforce these invariants — [`Timestamp::now`],
+/// All public constructors enforce these invariants: [`Timestamp::now`],
 /// [`Timestamp::from_unix`], [`Timestamp::from_str`], `From<SystemTime>`,
 /// and the optional `From<chrono::DateTime<Tz>>` either validate, saturate,
 /// or are infallible by construction. As a result, [`Buffer::format`] and
 /// [`fmt::Display`] never fail.
 ///
 /// With the default `std` feature, this type round-trips to and from
-/// [`std::time::SystemTime`] efficiently — the conversion is just a
+/// [`std::time::SystemTime`] efficiently: the conversion is just a
 /// `duration_since(UNIX_EPOCH)` followed by storing the two fields
 /// (saturating at the supported range bounds).
 ///
@@ -201,6 +202,8 @@ impl Timestamp {
     }
 
     /// Constructs a `Timestamp` from Unix seconds and nanoseconds.
+    ///
+    /// # Errors
     ///
     /// Returns [`TimestampError::OutOfRange`] if `seconds` is outside the
     /// representable year 1..=9999 range, or if `nanos >= 1_000_000_000`.
@@ -396,8 +399,8 @@ fn decode_offset(sign: u8, digits: [u8; 4]) -> Result<i64, TimestampError> {
 
 // 30 bytes is exactly enough for the longest valid timestamp:
 //   `YYYY-MM-DDTHH:mm:ss.sssssssssZ` (4+1+2+1+2 + 1 + 2+1+2+1+2 + 1+9 + 1 = 30).
-// Combined with a `u16` length below, the whole `Buffer` is 32 bytes — one
-// cacheline / four qwords — which keeps it cheap to copy and well-aligned on
+// Combined with a `u16` length below, the whole `Buffer` is 32 bytes (one
+// cacheline / four qwords), which keeps it cheap to copy and well-aligned on
 // the stack.
 const BUFFER_SIZE: usize = 30; // YYYY-MM-DDTHH:mm:ss.sssssssssZ
 const SECONDS_MIN: i64 = -62135596800;
@@ -436,6 +439,7 @@ const PAIR_TABLE: [u8; 200] = {
 /// let formatted = buf.format(ts);
 /// println!("{}", formatted);  // Prints the timestamp
 /// ```
+#[allow(missing_debug_implementations)]
 pub struct Buffer {
     bytes: [MaybeUninit<u8>; BUFFER_SIZE],
     // `len` is bounded by `BUFFER_SIZE` (30), so a `u16` is plenty and lets
@@ -598,7 +602,7 @@ impl Buffer {
     ///
     /// The date portion is computed by the Fliegel/Van Flandern algorithm,
     /// which converts a Julian Day Number into a Gregorian (Y, M, D) triple
-    /// using only integer arithmetic — no lookup tables and no branches.
+    /// using only integer arithmetic, with no lookup tables or branches.
     /// The original 1968 publication is:
     ///
     /// > Fliegel, H. F., and Van Flandern, T. C., "A Machine Algorithm for
@@ -608,16 +612,16 @@ impl Buffer {
     /// The magic constants encode the Gregorian calendar's irregular cycle
     /// of month lengths and leap years:
     ///
-    /// * `146097` — days in a 400-year Gregorian cycle (the smallest cycle
+    /// * `146097`: days in a 400-year Gregorian cycle (the smallest cycle
     ///   over which the calendar exactly repeats: `400*365 + 100 - 4 + 1`).
-    /// * `1461`   — days in a 4-year Julian cycle (`4*365 + 1`).
-    /// * `2447 / 80` — a piecewise-linear approximation of cumulative
+    /// * `1461`: days in a 4-year Julian cycle (`4*365 + 1`).
+    /// * `2447 / 80`: a piecewise-linear approximation of cumulative
     ///   month lengths (March-based), exploiting truncating integer
     ///   division so that successive months fall on the right day-of-year
     ///   boundary without a lookup table.
-    /// * `68569`  — shifts the Julian Day Number into the algorithm's
+    /// * `68569`: shifts the Julian Day Number into the algorithm's
     ///   internal positive range.
-    /// * `49`     — recovers the original year after the 100-year
+    /// * `49`: recovers the original year after the 100-year
     ///   regrouping done by the `n` term.
     ///
     /// We pre-bias `seconds` by the offset from 0001-01-01 to 1970-01-01 so
@@ -803,7 +807,7 @@ impl Buffer {
 
     /// Writes a 2-digit zero-padded number at a fixed offset.
     ///
-    /// Uses a 200-byte ASCII pair table (`"00", "01", …, "99"`) to do the
+    /// Uses a 200-byte ASCII pair table (`"00", "01", ..., "99"`) to do the
     /// conversion as one 2-byte load + one 2-byte store, saving the two
     /// `div_by_10`s the obvious code would use. The table is pre-built at
     /// compile time.
@@ -1068,8 +1072,8 @@ fn decode_fraction_digits(digits: &[u8]) -> Result<u32, TimestampError> {
 ///
 /// The shape of the formula is due to Howard Hinnant
 /// (<http://howardhinnant.github.io/date_algorithms.html#days_from_civil>),
-/// with the specific power-of-two divisor variant due to Gerben Stavenga
-/// — both surveyed in Josh Haberman's article
+/// with the specific power-of-two divisor variant due to Gerben Stavenga.
+/// Both are surveyed in Josh Haberman's article
 /// <https://blog.reverberate.org/2020/05/12/optimizing-date-algorithms.html>.
 /// This is a Rust port of the upb C implementation:
 /// <https://github.com/protocolbuffers/protobuf/blob/27421b97a0daa29e91460d377b0213f9e7be5d3f/upb/json/encode.c>.
@@ -1483,8 +1487,8 @@ mod tests {
         assert_eq!(ts_owned, ts_copy);
     }
 
-    /// Tests the `chrono::DateTime` → `Timestamp` → `chrono::DateTime`
-    /// round-trip (covers the `Timestamp → DateTime<Utc>` impl).
+    /// Tests the `chrono::DateTime` -> `Timestamp` -> `chrono::DateTime`
+    /// round-trip (covers the `Timestamp -> DateTime<Utc>` impl).
     #[test]
     #[cfg(feature = "chrono")]
     fn test_chrono_roundtrip() {
@@ -1543,7 +1547,7 @@ mod fraction_tests {
 
 /// Tests for the optional `postgres` feature. Round-trips a `Timestamp`
 /// through `ToSql`/`FromSql` using only the in-memory `BytesMut` / `&[u8]`
-/// representations — no live Postgres server required.
+/// representations, with no live Postgres server required.
 #[cfg(all(test, feature = "postgres"))]
 mod postgres_tests {
     use bytes::BytesMut;
@@ -1603,7 +1607,7 @@ mod postgres_tests {
         ts.to_sql(&Type::TIMESTAMPTZ, &mut buf).unwrap();
 
         let back = Timestamp::from_sql(&Type::TIMESTAMPTZ, &buf).unwrap();
-        // The bottom 3 digits of `nanos` are dropped by the µs encoding.
+        // The bottom 3 digits of `nanos` are dropped by the microsecond encoding.
         assert_eq!(back.subsec_nanos(), 123_456_000);
         assert_ne!(back, ts);
     }
@@ -1613,7 +1617,7 @@ mod postgres_tests {
     /// `nanos` negative and `secs` off-by-one.
     #[test]
     fn test_postgres_pre_epoch_decode() {
-        // 1969-12-31T23:00:00Z — Unix seconds = -3600. Postgres epoch is
+        // 1969-12-31T23:00:00Z has Unix seconds = -3600. Postgres epoch is
         // 2000-01-01 = Unix seconds 946_684_800, so microseconds since
         // Postgres epoch for this instant is
         // `(-3600 - 946_684_800) * 1_000_000 = -946_688_400_000_000`.
@@ -1625,7 +1629,7 @@ mod postgres_tests {
         assert_eq!(ts.subsec_nanos(), 0);
     }
 
-    /// `accepts` admits `TIMESTAMPTZ` only — both `ToSql::accepts` and
+    /// `accepts` admits `TIMESTAMPTZ` only: both `ToSql::accepts` and
     /// `FromSql::accepts` (which both produce identical predicates here)
     /// agree, and reject plain `TIMESTAMP`, `TEXT`, `INT8`, etc.
     #[test]
@@ -1660,7 +1664,7 @@ mod postgres_tests {
     fn test_postgres_from_sql_out_of_range() {
         // `Timestamp` range starts at `SECONDS_MIN = -62_135_596_800`
         // Unix seconds. Anything one second before that translates to a
-        // Postgres microsecond value one µs below this:
+        // Postgres microsecond value one microsecond below this:
         let underflow_secs = -62_135_596_800_i64 - 1;
         let underflow_micros = (underflow_secs - POSTGRES_EPOCH_UNIX_SECS) * 1_000_000;
         let bytes = underflow_micros.to_be_bytes();
