@@ -5,8 +5,10 @@
 //!
 //! ## Overview
 //!
-//! This library provides efficient serialization and deserialization of RFC3339/ISO8601
-//! timestamps in the format `YYYY-MM-DDTHH:mm:ss[.nnn]Z`. It supports:
+//! Parsing accepts RFC3339 timestamps with an optional fraction of 1 to 9 digits
+//! and a required `Z` or numeric offset (`+HH:MM` or `-HH:MM`). Both `T` and
+//! `Z` are case-insensitive. Formatting emits UTC with 0, 3, 6, or 9 fractional
+//! digits. The library supports:
 //!
 //! - Timestamps from year 1 to year 9999
 //! - Nanosecond precision (up to 9 decimal places)
@@ -24,7 +26,9 @@
 //! ```
 //! use std::str::FromStr;
 //! # use rfc3339_fast::Timestamp;
-//! let ts = Timestamp::from_str("2026-02-25T14:30:00Z").unwrap();
+//! let ts = Timestamp::from_str("2026-02-25T14:30:00.1234+05:30").unwrap();
+//! assert_eq!(ts.subsec_nanos(), 123_400_000);
+//! assert_eq!(ts.to_string(), "2026-02-25T09:00:00.123400Z");
 //! ```
 //!
 //! Formatting a timestamp to a string:
@@ -348,34 +352,23 @@ impl FromStr for Timestamp {
         let mut ascii = s.as_bytes();
 
         #[cfg(target_feature = "ssse3")]
-        let (seconds, nanos) = unsafe {
-            (
-                sse::decode_seconds(&mut ascii)?,
-                sse::decode_nanos(&mut ascii)?,
-            )
-        };
+        let seconds = unsafe { sse::decode_seconds(&mut ascii)? };
 
         #[cfg(target_feature = "neon")]
-        let (seconds, nanos) = unsafe {
-            (
-                neon::decode_seconds(&mut ascii)?,
-                neon::decode_nanos(&mut ascii)?,
-            )
-        };
+        let seconds = unsafe { neon::decode_seconds(&mut ascii)? };
 
         #[cfg(not(any(target_feature = "ssse3", target_feature = "neon")))]
-        let (seconds, nanos) = (decode_seconds(&mut ascii)?, decode_nanos(&mut ascii)?);
+        let seconds = decode_seconds(&mut ascii)?;
 
-        let offset = match ascii.first() {
-            Some(b'Z') => 0,
-            Some(&c @ (b'+' | b'-')) => decode_offset(ascii, c)?,
+        let (fraction, offset) = match ascii {
+            [fraction @ .., b'Z' | b'z'] => (fraction, 0),
+            [fraction @ .., sign @ (b'+' | b'-'), h10, h1, b':', m10, m1] => {
+                (fraction, decode_offset(*sign, [*h10, *h1, *m10, *m1])?)
+            }
             _ => return Err(TimestampError::InvalidFormat),
         };
 
-        // `decode_nanos` returns `i32` in `[0, 1_000_000_000)`, and
-        // `decode_seconds` keeps the year in 1..=9999, so the cast and
-        // unchecked constructor are sound here.
-        Ok(Self::new_unchecked(seconds + offset, nanos as u32))
+        Self::from_unix(seconds + offset, decode_nanos(fraction)?)
     }
 }
 
@@ -384,17 +377,9 @@ impl FromStr for Timestamp {
 /// Returns the value (in seconds) that must be added to the local-time seconds
 /// to yield UTC seconds. For example, `+05:00` yields `-18000`.
 #[inline]
-fn decode_offset(ascii: &[u8], sign: u8) -> Result<i64, TimestampError> {
-    // Expect exactly 6 bytes: [+-]HH:MM
-    if ascii.len() != 6 || ascii[3] != b':' {
-        return Err(TimestampError::InvalidFormat);
-    }
-
-    let h10 = ascii[1].wrapping_sub(b'0');
-    let h1 = ascii[2].wrapping_sub(b'0');
-    let m10 = ascii[4].wrapping_sub(b'0');
-    let m1 = ascii[5].wrapping_sub(b'0');
-    if (h10 | h1 | m10 | m1) > 9 {
+fn decode_offset(sign: u8, digits: [u8; 4]) -> Result<i64, TimestampError> {
+    let [h10, h1, m10, m1] = digits.map(|digit| digit.wrapping_sub(b'0'));
+    if h10 > 9 || h1 > 9 || m10 > 9 || m1 > 9 {
         return Err(TimestampError::InvalidFormat);
     }
 
@@ -950,6 +935,9 @@ fn atoi_consume(ascii: &mut &[u8]) -> i32 {
 #[inline]
 #[allow(dead_code)]
 fn decode_seconds(ascii: &mut &[u8]) -> Result<i64, TimestampError> {
+    if ascii.len() < 20 {
+        return Err(TimestampError::InvalidFormat);
+    }
     // 1972-01-01T01:00:00
     let year = decode_tsdigits(ascii, 4, Some(b'-'))?;
     let mon = decode_tsdigits(ascii, 2, Some(b'-'))?;
@@ -984,7 +972,7 @@ fn decode_tsdigits(
     mut digits: usize,
     after: Option<u8>,
 ) -> Result<i32, TimestampError> {
-    if after.is_some_and(|v| v != ascii[digits]) {
+    if after.is_some_and(|delimiter| !delimiter.eq_ignore_ascii_case(&ascii[digits])) {
         return Err(TimestampError::InvalidFormat);
     }
     let mut s = &ascii[..digits];
@@ -1000,43 +988,59 @@ fn decode_tsdigits(
     Ok(i)
 }
 
-/// Decodes the nanoseconds component from an ISO8601 timestamp string.
-///
-/// Parses the optional fractional seconds portion of a timestamp
-/// (format: `.nnn` where n is 3, 6, or 9 digits).
-///
-/// # Arguments
-///
-/// * `ascii` - A mutable reference to a byte slice. On success, this is
-///   advanced past the parsed nanoseconds field.
-///
-/// # Returns
-///
-/// - `Ok(nanos)` - The nanosecond value (0-999,999,999)
-/// - `Err(TimestampError::InvalidFormat)` - If the fractional seconds format is invalid
-///   (must be 3, 6, or 9 digits)
+/// Decodes an optional fraction, right-padding up to nine digits with zeros.
 #[inline]
-#[allow(dead_code)]
-fn decode_nanos(ascii: &mut &[u8]) -> Result<i32, TimestampError> {
-    let mut nanos: i32 = 0;
-    if ascii[0] == b'.' {
-        let mut remaining = &ascii[1..];
-        nanos = atoi_consume(&mut remaining);
-        let digits = ascii.len() - 1 - remaining.len();
-        match digits {
-            3 | 6 | 9 => {}
-            _ => {
-                return Err(TimestampError::InvalidFormat);
-            }
+fn decode_nanos(fraction: &[u8]) -> Result<u32, TimestampError> {
+    let digits = match fraction {
+        [] => return Ok(0),
+        [b'.', digits @ ..] if (1..=9).contains(&digits.len()) => digits,
+        _ => return Err(TimestampError::InvalidFormat),
+    };
+
+    #[cfg(any(target_feature = "ssse3", target_feature = "neon"))]
+    {
+        let mut padded = [b'0'; 16];
+        match digits.len() {
+            9 => padded[..9].copy_from_slice(digits),
+            6 => padded[..6].copy_from_slice(digits),
+            3 => padded[..3].copy_from_slice(digits),
+            _ => return decode_fraction_digits(digits),
         }
-        let mut exp_lg10 = 9 - digits as i32;
-        while exp_lg10 > 0 {
-            exp_lg10 -= 1;
-            nanos *= 10;
+        #[cfg(target_feature = "ssse3")]
+        unsafe {
+            sse::decode_nanos(&padded)
         }
-        *ascii = remaining;
+        #[cfg(target_feature = "neon")]
+        unsafe {
+            neon::decode_nanos(&padded)
+        }
     }
-    Ok(nanos)
+    #[cfg(not(any(target_feature = "ssse3", target_feature = "neon")))]
+    decode_fraction_digits(digits)
+}
+
+#[inline]
+fn decode_fraction_digits(digits: &[u8]) -> Result<u32, TimestampError> {
+    const SCALE: [u32; 9] = [
+        100_000_000,
+        10_000_000,
+        1_000_000,
+        100_000,
+        10_000,
+        1_000,
+        100,
+        10,
+        1,
+    ];
+    let mut value = 0;
+    for &byte in digits {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return Err(TimestampError::InvalidFormat);
+        }
+        value = value * 10 + u32::from(digit);
+    }
+    Ok(value * SCALE[digits.len() - 1])
 }
 
 /// Calculates the number of days from a given date to the Unix epoch (1970-01-01).
@@ -1158,32 +1162,6 @@ mod tests {
         assert!(decode_seconds(input).is_err());
     }
 
-    /// Tests decoding of the nanoseconds component from an ISO8601 timestamp.
-    #[test]
-    fn test_decode_nanos() {
-        let s = ".987654321Z";
-        let input = &mut s.as_bytes();
-        assert_eq!(decode_nanos(input).unwrap(), 987654321);
-        assert_eq!(input, b"Z");
-
-        let s = ".987654+00:00";
-        let input = &mut s.as_bytes();
-        assert_eq!(decode_nanos(input).unwrap(), 987654000);
-        assert_eq!(input, b"+00:00");
-    }
-
-    /// Tests that invalid characters in the nanoseconds field are properly rejected.
-    #[test]
-    fn test_decode_nanos_invalid_chars() {
-        let s = ".98/654321Z";
-        let input = &mut s.as_bytes();
-        assert!(decode_nanos(input).is_err());
-
-        let s = ".98:654321Z";
-        let input = &mut s.as_bytes();
-        assert!(decode_nanos(input).is_err());
-    }
-
     /// Tests ASCII-to-integer conversion with optional sign.
     #[test]
     fn test_atoi_consume() {
@@ -1227,6 +1205,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_parse_fraction_widths() {
+        for (digits, nanos) in [
+            ("5", 500_000_000),
+            ("01", 10_000_000),
+            ("123", 123_000_000),
+            ("1234", 123_400_000),
+            ("12345", 123_450_000),
+            ("123456", 123_456_000),
+            ("1234567", 123_456_700),
+            ("12345678", 123_456_780),
+            ("123456789", 123_456_789),
+        ] {
+            let expected = Timestamp::from_unix(0, nanos).unwrap();
+            for (local, zone) in [
+                ("1970-01-01T00:00:00", "Z"),
+                ("1970-01-01T00:00:00", "+00:00"),
+                ("1970-01-01T05:30:00", "+05:30"),
+                ("1969-12-31T16:00:00", "-08:00"),
+            ] {
+                let input = format!("{local}.{digits}{zone}");
+                assert_eq!(Timestamp::from_str(&input), Ok(expected), "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_case_and_negative_zero() {
+        let expected = Timestamp::from(UNIX_EPOCH);
+        for input in [
+            "1970-01-01t00:00:00Z",
+            "1970-01-01T00:00:00z",
+            "1970-01-01t00:00:00.000z",
+            "1970-01-01t00:00:00-00:00",
+        ] {
+            assert_eq!(Timestamp::from_str(input), Ok(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn test_parse_offset_out_of_range() {
+        for input in ["0001-01-01T00:00:00+00:01", "9999-12-31T23:59:59-00:01"] {
+            assert_eq!(Timestamp::from_str(input), Err(TimestampError::OutOfRange));
+        }
+    }
+
+    #[test]
+    fn test_parse_invalid_suffix() {
+        for suffix in [
+            "Zfoo",
+            "zZ",
+            "Z+00:00",
+            ".123Zfoo",
+            ".1234z ",
+            ".Z",
+            ".+00:00",
+            ".12aZ",
+            ".12345a+00:00",
+            ".1234567890Z",
+            ".1234567890+00:00",
+            ".1234",
+            ".99999999999999999999Z",
+        ] {
+            let input = format!("1970-01-01T00:00:00{suffix}");
+            assert!(Timestamp::from_str(&input).is_err(), "{input}");
+        }
+    }
+
     /// Tests parsing of RFC3339 numeric timezone offsets.
     #[test]
     fn test_parse_offset() {
@@ -1254,11 +1300,17 @@ mod tests {
         let utc = Timestamp::from_str("2026-02-25T09:00:00Z").unwrap();
         let off = Timestamp::from_str("2026-02-25T14:30:00+05:30").unwrap();
         assert_eq!(utc, off);
+
+        let trimmed = Timestamp::from_str("2026-02-25T17:30:00.1234+08:30").unwrap();
+        assert_eq!(trimmed.to_string(), "2026-02-25T09:00:00.123400Z");
     }
 
     /// Tests rejection of malformed timezone offsets and other trailing input.
     #[test]
     fn test_parse_offset_invalid() {
+        assert!(Timestamp::from_str("").is_err());
+        assert!(Timestamp::from_str("2026-02-25X14:30:00Z").is_err());
+        assert!(Timestamp::from_str("2026-02-25T14-30:00Z").is_err());
         // Missing colon.
         assert!(Timestamp::from_str("2026-02-25T14:30:00+0500").is_err());
         // Wrong colon position.
@@ -1458,22 +1510,34 @@ mod tests {
         assert_eq!(cloned.len, 0);
     }
 
-    /// Tests the 3-digit nanosecond branch (covers the inner multiplication
-    /// loop running its full 6 iterations).
-    #[test]
-    fn test_decode_nanos_3digit() {
-        let s = ".042Z";
-        let input = &mut s.as_bytes();
-        assert_eq!(decode_nanos(input).unwrap(), 42_000_000);
-        assert_eq!(input, b"Z");
-    }
-
     /// Pins the in-memory layout of `Buffer` so that future changes to
     /// `BUFFER_SIZE` or the `len` field type don't accidentally regress the
     /// "fits in one cacheline / four qwords" property.
     #[test]
     fn test_buffer_size() {
         assert_eq!(core::mem::size_of::<Buffer>(), 32);
+    }
+}
+
+#[cfg(test)]
+mod fraction_tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_nanos() {
+        assert_eq!(decode_nanos(b".042"), Ok(42_000_000));
+        assert_eq!(decode_nanos(b".987654"), Ok(987_654_000));
+        assert_eq!(decode_nanos(b".987654321"), Ok(987_654_321));
+    }
+
+    #[test]
+    fn test_decode_nanos_invalid() {
+        for fraction in [".", ".98/654321", ".98:654321", ".1234567890", ".+1", ".-1"] {
+            assert_eq!(
+                decode_nanos(fraction.as_bytes()),
+                Err(TimestampError::InvalidFormat)
+            );
+        }
     }
 }
 

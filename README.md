@@ -69,7 +69,9 @@ Parse an RFC3339/ISO8601 timestamp string:
 use std::str::FromStr;
 use rfc3339_fast::Timestamp;
 
-let ts = Timestamp::from_str("2026-02-25T14:30:00Z")?;
+let ts = Timestamp::from_str("2026-02-25T14:30:00.1234+05:30")?;
+assert_eq!(ts.subsec_nanos(), 123_400_000);
+assert_eq!(ts.to_string(), "2026-02-25T09:00:00.123400Z");
 ```
 
 ### Formatting Timestamps
@@ -161,7 +163,7 @@ sub-microsecond nanoseconds in a `Timestamp` are truncated on encode.
 
 ## Timestamp Format
 
-The library uses the ISO8601/RFC3339 format:
+The formatter emits UTC timestamps in this form:
 
 ```
 YYYY-MM-DDTHH:mm:ss[.nnn]Z
@@ -174,8 +176,13 @@ Where:
 - **HH** - Hour (00-23)
 - **mm** - Minute (00-59)
 - **ss** - Second (00-59)
-- **[.nnn]** - Optional fractional seconds (3, 6, or 9 digits for millisecond, microsecond, or nanosecond precision)
+- **[.nnn]** - Optional fractional seconds (3, 6, or 9 digits, omitted for whole seconds)
 - **Z** - UTC timezone indicator
+
+The parser accepts 1 to 9 fractional digits after the decimal point and
+right-pads them with zeros to nanoseconds. For example, `.5` means
+500,000,000 nanoseconds. It accepts either case for `T` and `Z`, as well as
+numeric offsets (`+HH:MM` or `-HH:MM`). The timezone must end the input.
 
 ## Performance
 
@@ -277,11 +284,9 @@ match Timestamp::from_str("invalid-timestamp") {
 
 ## Limitations
 
-- Parses UTC (`Z`) and numeric offsets (`+HH:MM` / `-HH:MM`); offsets are
-  normalized to UTC on parse.
-- Formatting always emits UTC (`Z`); the original offset is not preserved on
-  round-trip.
-- Fractional seconds must be exactly 3, 6, or 9 digits.
+- Parsing normalizes offsets to UTC. Formatting does not preserve the original
+  offset, including the distinction between `-00:00` and `Z`.
+- Fractions longer than 9 digits are rejected, not rounded or truncated.
 
 ## Algorithm Notes
 

@@ -1,15 +1,15 @@
 use core::arch::aarch64::{
-    uint16x8_t, uint32x4_t, uint8x16_t, uint8x16x2_t, vandq_u8, vcgtq_u8, vcltq_u8, vget_high_u8,
-    vget_lane_u64, vget_low_u16, vget_low_u8, vld1q_u16, vld1q_u8, vmaxvq_u8, vmovl_u8,
-    vmull_high_u16, vmull_u16, vmulq_u16, vpaddq_u32, vqaddq_u16, vqtbl2q_u8, vreinterpret_u64_u8,
-    vreinterpretq_u16_u8, vshrn_n_u16, vst1q_u16, vst1q_u32, vsubq_u8, vuzp1q_u16, vuzp2q_u16,
+    uint16x8_t, uint32x4_t, uint8x16_t, uint8x16x2_t, vcgtq_u8, vdupq_n_u8, vget_high_u8,
+    vget_low_u16, vget_low_u8, vld1q_u16, vld1q_u8, vmaxvq_u8, vmovl_u8, vmull_high_u16, vmull_u16,
+    vmulq_u16, vpaddq_u32, vqaddq_u16, vqtbl1q_u8, vqtbl2q_u8, vst1q_u16, vst1q_u32, vsubq_u8,
+    vuzp1q_u16, vuzp2q_u16,
 };
 
 use crate::TimestampError;
 
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn decode_seconds(ascii: &mut &[u8]) -> Result<i64, TimestampError> {
-    const LOWER_BOUND: [u8; 16] = *b"00000000000000T:";
+    const LOWER_BOUND: [u8; 16] = *b"00000000000000::";
 
     const UPPER_BOUND: [u8; 16] = [
         9, 9, 9, 9, // Year
@@ -36,13 +36,13 @@ pub(super) unsafe fn decode_seconds(ascii: &mut &[u8]) -> Result<i64, TimestampE
         11, 12, // Hour
         14, 15, // Minute
         30, 31, // Second  (source bytes 17,18)
-        10, // 'T'
+        13, // first colon
         29, // last colon (source byte 16)
     ];
 
     unsafe {
         // YYYY-MM-DDTHH:MM:SS
-        if ascii.len() < 20 {
+        if ascii.len() < 20 || !matches!(ascii[10], b'T' | b't') {
             return Err(TimestampError::InvalidFormat);
         }
         let vec0 = vld1q_u8(ascii.as_ptr());
@@ -85,79 +85,23 @@ pub(super) unsafe fn decode_seconds(ascii: &mut &[u8]) -> Result<i64, TimestampE
 }
 
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn decode_nanos(ascii: &mut &[u8]) -> Result<i32, TimestampError> {
-    if ascii[0] != b'.' {
-        return Ok(0);
-    }
-
-    const ASCII_ZERO: [u8; 16] = [b'0'; 16];
-    const DIGIT_MAX: [u8; 16] = [10; 16];
-
-    const THREE_DIGITS: u64 = 0x0000_0000_0000_FFF0;
-    const SIX_DIGITS: u64 = 0x0000_0000_FFF0_FFF0;
-    const NINE_DIGITS: u64 = 0x0000_FFF0_FFF0_FFF0;
-
+pub(super) unsafe fn decode_nanos(padded: &[u8; 16]) -> Result<u32, TimestampError> {
+    const SPREAD: [u8; 16] = [255, 0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255, 255, 255, 255];
     const MULT_100_10: [u8; 16] = [0, 100, 10, 1, 0, 100, 10, 1, 0, 100, 10, 1, 0, 100, 10, 1];
     const MULT_1000: [u16; 8] = [1000, 1000, 1000, 1000, 1, 1, 0, 0];
 
     unsafe {
-        let mut tmp = match ascii.len() {
-            // .123Z
-            5 => {
-                let t: [u8; 16] = [
-                    0, ascii[1], ascii[2], ascii[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                ];
-                vld1q_u8(t.as_ptr())
-            }
-            // .123456Z
-            8 => {
-                let t: [u8; 16] = [
-                    0, ascii[1], ascii[2], ascii[3], 0, ascii[4], ascii[5], ascii[6], 0, 0, 0, 0,
-                    0, 0, 0, 0,
-                ];
-                vld1q_u8(t.as_ptr())
-            }
-            // .123456789Z
-            11..=16 => {
-                let t: [u8; 16] = [
-                    0, ascii[1], ascii[2], ascii[3], 0, ascii[4], ascii[5], ascii[6], 0, ascii[7],
-                    ascii[8], ascii[9], 0, 0, 0, 0,
-                ];
-                vld1q_u8(t.as_ptr())
-            }
-            _ => {
-                return Err(TimestampError::InvalidFormat);
-            }
-        };
-
-        // input validation
-        let ascii_zero = vld1q_u8(ASCII_ZERO.as_ptr());
-        let digit_max = vld1q_u8(DIGIT_MAX.as_ptr());
-        tmp = vsubq_u8(tmp, ascii_zero);
-        let valid_digits = vcltq_u8(tmp, digit_max);
-
-        let mask = neon_nibblemask(valid_digits);
-
-        // including the leading '.'
-        let offset = if mask | NINE_DIGITS == mask {
-            10
-        } else if mask | SIX_DIGITS == mask {
-            7
-        } else if mask | THREE_DIGITS == mask {
-            4
-        } else {
+        let digits = vsubq_u8(vld1q_u8(padded.as_ptr()), vdupq_n_u8(b'0'));
+        if vmaxvq_u8(digits) > 9 {
             return Err(TimestampError::InvalidFormat);
-        };
+        }
 
-        tmp = vandq_u8(tmp, valid_digits);
-
+        let tmp = vqtbl1q_u8(digits, vld1q_u8(SPREAD.as_ptr()));
         let tmp = maddubs_neon(tmp, vld1q_u8(MULT_100_10.as_ptr()));
         let tmp = madd_neon(tmp, vld1q_u16(MULT_1000.as_ptr()));
 
-        let mut out: [i32; 4] = [0; 4];
-        vst1q_u32(out.as_mut_ptr().cast(), tmp);
-
-        *ascii = &ascii[offset..];
+        let mut out: [u32; 4] = [0; 4];
+        vst1q_u32(out.as_mut_ptr(), tmp);
 
         Ok(out[0] * 1000 + out[1] + out[2])
     }
@@ -196,27 +140,6 @@ unsafe fn madd_neon(a: uint16x8_t, b: uint16x8_t) -> uint32x4_t {
     }
 }
 
-/// Packs the most significant bit of each byte in `input` into a 64-bit
-/// integer, using 4 bits per input byte (a "nibble mask").
-///
-/// This is the canonical AArch64 idiom for emulating x86 `pmovmskb`. It
-/// uses a single `shrn #4` to narrow 16 bytes into 8 nibble-pairs, packed
-/// into a `u64` (low nibble = even input byte, high nibble = odd input byte).
-/// Each input byte is expected to be either `0xFF` or `0x00` (a compare
-/// result); the corresponding output nibble is then `0xF` or `0x0`.
-///
-/// Significantly cheaper on AArch64 than the SSE2-style emulation using
-/// `vshlq_u8` + `vaddv_u8` reductions.
-#[inline]
-#[target_feature(enable = "neon")]
-unsafe fn neon_nibblemask(input: uint8x16_t) -> u64 {
-    #[allow(unused_unsafe)]
-    unsafe {
-        let narrowed = vshrn_n_u16::<4>(vreinterpretq_u16_u8(input));
-        vget_lane_u64::<0>(vreinterpret_u64_u8(narrowed))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,44 +161,5 @@ mod tests {
         let s = "20:6-02-25T14:30:00Z";
         let input = &mut s.as_bytes();
         assert!(unsafe { decode_seconds(input).is_err() });
-    }
-
-    #[test]
-    fn test_decode_nanos() {
-        let s = ".987654321Z";
-        let input = &mut s.as_bytes();
-        assert_eq!(unsafe { decode_nanos(input).unwrap() }, 987654321);
-        assert_eq!(input, b"Z");
-
-        let s = ".987654+00:00";
-        let input = &mut s.as_bytes();
-        assert_eq!(unsafe { decode_nanos(input).unwrap() }, 987654000);
-        assert_eq!(input, b"+00:00");
-    }
-
-    #[test]
-    fn test_decode_nanos_invalid_chars() {
-        let s = ".98/654321Z";
-        let input = &mut s.as_bytes();
-        assert!(unsafe { decode_nanos(input).is_err() });
-
-        let s = ".98:654321Z";
-        let input = &mut s.as_bytes();
-        assert!(unsafe { decode_nanos(input).is_err() });
-    }
-
-    /// Covers the catch-all length arm of the NEON `decode_nanos` (lengths
-    /// other than 5, 8, or 11..=16 must return `InvalidFormat`).
-    #[test]
-    fn test_decode_nanos_invalid_length() {
-        // Length 4: too short to be a 3-digit `.123Z`.
-        let s = ".12Z";
-        let input = &mut s.as_bytes();
-        assert!(unsafe { decode_nanos(input).is_err() });
-
-        // Length 7: between the 3- and 6-digit cases.
-        let s = ".12345Z";
-        let input = &mut s.as_bytes();
-        assert!(unsafe { decode_nanos(input).is_err() });
     }
 }
