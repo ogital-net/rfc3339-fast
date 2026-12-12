@@ -67,6 +67,8 @@ jobs:
   msrv:
     name: MSRV (1.85)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
     steps:
       - uses: actions/checkout@v4
 
