@@ -287,6 +287,10 @@ match Timestamp::from_str("invalid-timestamp") {
 - Parsing normalizes offsets to UTC. Formatting does not preserve the original
   offset, including the distinction between `-00:00` and `Z`.
 - Fractions longer than 9 digits are rejected, not rounded or truncated.
+- For performance, the SIMD parser intentionally skips checking the `-`
+  separators between year, month, and day. Those bytes do not affect the parsed
+  value, but the scalar parser checks them. Validate separately if you require
+  strict RFC3339 input.
 
 ## Algorithm Notes
 
